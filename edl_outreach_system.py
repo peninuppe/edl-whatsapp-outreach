@@ -31,6 +31,7 @@ import uuid
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -56,13 +57,13 @@ CONFIG = {
     "stagger_launch_seconds": 4,
     "headless": False,
 
-    "active_hours_start": "09:30",
-    "active_hours_end": "20:30",
+    "active_hours_start": "00:00",
+    "active_hours_end": "23:59",
 
     "min_delay_seconds": 15,
     "max_delay_seconds": 30,
-    "mean_delay_seconds": 85,
-    "std_delay_seconds": 25,
+    "mean_delay_seconds": 22,
+    "std_delay_seconds": 4,
 
     "input_excel_path": "input_leads.xlsx",
     "audit_excel_path": "EDL_Outreach_Audit_Ledger.xlsx",
@@ -470,17 +471,6 @@ class SeatWorker:
             await self._send_to_lead(lead)
             self.seat_queue.task_done()
 
-    async def _type_multiline_message(self, message: str) -> None:
-        assert self.page is not None
-        lines = message.split("\n")
-        for idx, line in enumerate(lines):
-            if line:
-                await self.page.keyboard.type(line, delay=random.randint(15, 35))
-            if idx < len(lines) - 1:
-                await self.page.keyboard.down("Shift")
-                await self.page.keyboard.press("Enter")
-                await self.page.keyboard.up("Shift")
-
     async def _send_to_lead(self, lead: Dict[str, Any]) -> None:
         assert self.page is not None
         phone_digits = re.sub(r"\D", "", lead["phone"])
@@ -498,14 +488,18 @@ class SeatWorker:
 
         event_id = str(uuid.uuid4())
         now_iso = datetime.now(self.tz).isoformat()
-        target_url = f"https://web.whatsapp.com/send?phone={phone_digits}"
+        encoded_text = quote(message, safe="")
+        target_url = f"https://web.whatsapp.com/send?phone={phone_digits}&text={encoded_text}"
 
         try:
             self.last_action = f"Opening chat for {name} ({lead['phone']})"
             await self.page.goto(target_url, wait_until="domcontentloaded")
-            await asyncio.sleep(random.uniform(4.0, 6.5))
+            await asyncio.sleep(random.uniform(5.0, 8.0))
 
-            invalid_popup = self.page.locator('div:has-text("Phone number shared via url is invalid")')
+            invalid_popup = self.page.locator(
+                'div:has-text("Phone number shared via url is invalid"), '
+                'div:has-text("isn\'t on WhatsApp")'
+            )
             if await invalid_popup.count() > 0:
                 ok_btn = self.page.locator('button:has-text("OK"), div[role="button"]:has-text("OK")')
                 if await ok_btn.count() > 0:
@@ -532,13 +526,34 @@ class SeatWorker:
                 self.last_action = f"Invalid number skipped: {lead['phone']}"
                 return
 
-            msg_box = self.page.locator('footer div[contenteditable="true"][role="textbox"]')
-            await msg_box.wait_for(state="visible", timeout=25000)
+            # Wait for the pre-filled composer / Send button without relying on <footer>
+            ready_target = self.page.locator(
+                'button[aria-label="Send"], '
+                'span[data-icon="send"], '
+                'span[data-icon="wds-ic-send-filled"], '
+                'div[contenteditable="true"][data-tab="10"], '
+                'div[aria-placeholder="Type a message"]'
+            ).first
+            await ready_target.wait_for(state="visible", timeout=35000)
+            await asyncio.sleep(random.uniform(1.0, 2.0))
 
-            await msg_box.click()
-            await self._type_multiline_message(message)
-            await asyncio.sleep(random.uniform(0.8, 1.8))
-            await self.page.keyboard.press("Enter")
+            send_btn = self.page.locator(
+                'button[aria-label="Send"], '
+                'span[data-icon="send"], '
+                'span[data-icon="wds-ic-send-filled"]'
+            ).first
+
+            if await send_btn.count() > 0 and await send_btn.is_visible():
+                await send_btn.click()
+            else:
+                composer = self.page.locator(
+                    'div[contenteditable="true"][data-tab="10"], '
+                    'div[aria-placeholder="Type a message"]'
+                ).last
+                await composer.click()
+                await asyncio.sleep(0.5)
+                await self.page.keyboard.press("Enter")
+
             await asyncio.sleep(2.5)
 
             daily_count = self.ledger.record_dispatch(
