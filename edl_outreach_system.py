@@ -53,7 +53,7 @@ CONFIG = {
 
     "seat_count": 2,
     "seat_names": ["Penin", "Raja"],
-    "daily_cap_per_seat": 30,
+    "daily_cap_per_seat": 32,
     "stagger_launch_seconds": 4,
     "headless": False,
 
@@ -62,8 +62,8 @@ CONFIG = {
 
     "min_delay_seconds": 15,
     "max_delay_seconds": 30,
-    "mean_delay_seconds": 22,
-    "std_delay_seconds": 4,
+    "mean_delay_seconds": 50,
+    "std_delay_seconds": 10,
 
     "input_excel_path": "input_leads.xlsx",
     "audit_excel_path": "EDL_Outreach_Audit_Ledger.xlsx",
@@ -354,14 +354,14 @@ class SeatWorker:
         self,
         seat_id: str,
         profile_dir: str,
-        seat_queue: asyncio.Queue,
+        shared_queue: asyncio.Queue,
         ledger: StorageLedger,
         telemetry: TelemetryDispatcher,
         config: Dict[str, Any],
     ) -> None:
         self.seat_id = seat_id
         self.profile_dir = profile_dir
-        self.seat_queue = seat_queue
+        self.shared_queue = shared_queue
         self.ledger = ledger
         self.telemetry = telemetry
         self.config = config
@@ -427,6 +427,13 @@ class SeatWorker:
         return False
 
     async def run(self) -> None:
+        # Check daily cap immediately before waiting on QR/auth if already maxed out
+        sent_today = self.ledger.get_seat_daily_count(self.seat_id)
+        if sent_today >= self.config["daily_cap_per_seat"]:
+            self.status = "CAP_REACHED"
+            self.last_action = f"Daily cap reached ({sent_today}/{self.config['daily_cap_per_seat']}) — remaining leads routed to other profile"
+            return
+
         while self.status != "READY":
             await self._check_auth_state()
             if self.status == "READY":
@@ -452,31 +459,118 @@ class SeatWorker:
                 await asyncio.sleep(30)
                 continue
 
+            # Dynamic Daily-Cap Check: stop this seat and leave remaining shared_queue items for the other seat
             sent_today = self.ledger.get_seat_daily_count(self.seat_id)
             if sent_today >= self.config["daily_cap_per_seat"]:
                 self.status = "CAP_REACHED"
-                self.last_action = f"Daily cap reached ({sent_today}/{self.config['daily_cap_per_seat']})"
+                self.last_action = (
+                    f"Daily cap reached ({sent_today}/{self.config['daily_cap_per_seat']}) "
+                    f"— remaining queue assigned to other profile"
+                )
+                await self.telemetry.send_event({
+                    "event_type": "SEAT_STATUS",
+                    "seat_id": self.seat_id,
+                    "seat_status": "CAP_REACHED",
+                    "seat_daily_count": sent_today,
+                    "anomaly_detail": f"{self.seat_id} reached daily cap; overflow routed to active seat",
+                })
                 break
 
-            if self.seat_queue.empty():
+            try:
+                lead = self.shared_queue.get_nowait()
+            except asyncio.QueueEmpty:
                 self.status = "COMPLETED"
                 self.last_action = f"Runned Successfully ({self.sent_in_session} sent via {self.seat_id})"
                 break
 
-            lead = await self.seat_queue.get()
-            wait_sec = self._human_delay()
-            self.last_action = f"Waiting {int(wait_sec)}s before sending to {lead['name']}"
-            await asyncio.sleep(wait_sec)
+            try:
+                wait_sec = self._human_delay()
+                self.last_action = f"Waiting {int(wait_sec)}s before sending to {lead['name']}"
+                await asyncio.sleep(wait_sec)
 
-            await self._send_to_lead(lead)
-            self.seat_queue.task_done()
+                await self._send_to_lead(lead)
+            finally:
+                self.shared_queue.task_done()
+
+    async def _trigger_send_and_verify(self) -> bool:
+        """
+        Waits for the pre-filled ?text= draft to load into WhatsApp Web's chat composer,
+        clicks the Send button (and/or presses Enter inside the composer), and verifies
+        that the draft text actually cleared from the input box.
+        """
+        assert self.page is not None
+
+        composer_selector = (
+            '#main div[contenteditable="true"][data-tab="10"], '
+            '#main footer div[contenteditable="true"], '
+            'div[contenteditable="true"][aria-placeholder="Type a message"]'
+        )
+        send_btn_selector = (
+            '#main button[aria-label="Send"], '
+            '#main button:has(span[data-icon="send"]), '
+            '#main button:has(span[data-icon="wds-ic-send-filled"]), '
+            'button[aria-label="Send"], '
+            'button:has(span[data-icon*="send"])'
+        )
+
+        # 1. Wait for the chat pane composer to be visible
+        composer = self.page.locator(composer_selector).last
+        await composer.wait_for(state="visible", timeout=35000)
+
+        # 2. Wait up to 8s for WhatsApp Web to hydrate the ?text= draft into the composer
+        for _ in range(16):
+            draft_text = (await composer.inner_text()).strip()
+            if len(draft_text) > 10:
+                break
+            await asyncio.sleep(0.5)
+
+        # 3. Attempt sending up to 4 times using both Send button click and native Enter key
+        for _attempt in range(4):
+            # Method A: Click the Send <button> element via Playwright & DOM MouseEvent
+            send_btn = self.page.locator(send_btn_selector).first
+            if await send_btn.count() > 0 and await send_btn.is_visible():
+                try:
+                    await send_btn.click(force=True, timeout=4000)
+                except Exception:
+                    pass
+                await asyncio.sleep(0.8)
+
+                # Check if composer cleared
+                if len((await composer.inner_text()).strip()) == 0:
+                    return True
+
+                # Dispatch native DOM click on the button in case React ignored synthetic click
+                try:
+                    await send_btn.evaluate(
+                        "el => { const btn = el.closest('button') || el; btn.click(); }"
+                    )
+                except Exception:
+                    pass
+                await asyncio.sleep(0.8)
+
+                if len((await composer.inner_text()).strip()) == 0:
+                    return True
+
+            # Method B: Focus the Lexical composer directly and press Enter
+            try:
+                await composer.click(force=True, timeout=4000)
+                await asyncio.sleep(0.3)
+                await self.page.keyboard.press("Enter")
+            except Exception:
+                pass
+            await asyncio.sleep(1.2)
+
+            if len((await composer.inner_text()).strip()) == 0:
+                return True
+
+        return False
 
     async def _send_to_lead(self, lead: Dict[str, Any]) -> None:
         assert self.page is not None
         phone_digits = re.sub(r"\D", "", lead["phone"])
         name = lead["name"]
-        domain = lead["domain"]
-        college = lead["college"]
+        domain = lead.get("domain") or "Software Development"
+        college = lead.get("college") or "your institution"
 
         greeting = random.choice(GREETINGS)
         last_date = self._get_tomorrow_deadline()
@@ -494,7 +588,7 @@ class SeatWorker:
         try:
             self.last_action = f"Opening chat for {name} ({lead['phone']})"
             await self.page.goto(target_url, wait_until="domcontentloaded")
-            await asyncio.sleep(random.uniform(5.0, 8.0))
+            await asyncio.sleep(random.uniform(4.5, 6.5))
 
             invalid_popup = self.page.locator(
                 'div:has-text("Phone number shared via url is invalid"), '
@@ -526,35 +620,11 @@ class SeatWorker:
                 self.last_action = f"Invalid number skipped: {lead['phone']}"
                 return
 
-            # Wait for the pre-filled composer / Send button without relying on <footer>
-            ready_target = self.page.locator(
-                'button[aria-label="Send"], '
-                'span[data-icon="send"], '
-                'span[data-icon="wds-ic-send-filled"], '
-                'div[contenteditable="true"][data-tab="10"], '
-                'div[aria-placeholder="Type a message"]'
-            ).first
-            await ready_target.wait_for(state="visible", timeout=35000)
-            await asyncio.sleep(random.uniform(1.0, 2.0))
+            sent_ok = await self._trigger_send_and_verify()
+            if not sent_ok:
+                raise RuntimeError("Message remained drafted in composer after send attempts")
 
-            send_btn = self.page.locator(
-                'button[aria-label="Send"], '
-                'span[data-icon="send"], '
-                'span[data-icon="wds-ic-send-filled"]'
-            ).first
-
-            if await send_btn.count() > 0 and await send_btn.is_visible():
-                await send_btn.click()
-            else:
-                composer = self.page.locator(
-                    'div[contenteditable="true"][data-tab="10"], '
-                    'div[aria-placeholder="Type a message"]'
-                ).last
-                await composer.click()
-                await asyncio.sleep(0.5)
-                await self.page.keyboard.press("Enter")
-
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(2.0)
 
             daily_count = self.ledger.record_dispatch(
                 self.seat_id, lead["candidate_id"], "SENT", f"Sent via {self.seat_id} (Deadline: {last_date})"
@@ -621,9 +691,9 @@ class OutreachOrchestrator:
             f"seat_{i:02d}" for i in range(1, config["seat_count"] + 1)
         ])[: config["seat_count"]]
 
-        self.seat_queues: Dict[str, asyncio.Queue] = {
-            seat: asyncio.Queue() for seat in self.seat_names
-        }
+        # Shared queue so if one profile hits its daily cap, the remaining leads
+        # are automatically picked up by whichever profile still has capacity
+        self.shared_queue: asyncio.Queue = asyncio.Queue()
         self.workers: List[SeatWorker] = []
 
     async def _load_leads(self) -> int:
@@ -631,20 +701,19 @@ class OutreachOrchestrator:
         self.ledger.ingest_input_excel(tracker_sent)
         pending = self.ledger.get_pending_leads()
 
-        # Equal 50/50 split across Penin and Raja
-        for idx, lead in enumerate(pending):
-            target_seat = self.seat_names[idx % len(self.seat_names)]
-            self.seat_queues[target_seat].put_nowait(lead)
+        for lead in pending:
+            self.shared_queue.put_nowait(lead)
 
         return len(pending)
 
     def _render_dashboard_table(self) -> Table:
         sheets_state = "CONNECTED (Webhook)" if self.telemetry.enabled else "LOCAL-ONLY (Add GAS_WEBHOOK_URL in .env)"
         done_count, total_count = self.ledger.get_progress_counts()
+        remaining_q = self.shared_queue.qsize()
         progress_label = (
             f"ALL {total_count} LEADS COMPLETED"
             if total_count > 0 and done_count == total_count
-            else f"Progress: {done_count}/{total_count}"
+            else f"Progress: {done_count}/{total_count} | Shared Queue Left: {remaining_q}"
         )
         table = Table(
             title=f"Exposys Data Labs — Outreach Monitor | {progress_label} | Google Sheets: {sheets_state}"
@@ -652,22 +721,21 @@ class OutreachOrchestrator:
         table.add_column("Profile", style="cyan", no_wrap=True)
         table.add_column("Status", style="bold")
         table.add_column("Daily Cap", justify="right")
-        table.add_column("Queue", justify="right")
+        table.add_column("Shared Queue", justify="right")
         table.add_column("Last Activity / Telemetry")
 
         for w in self.workers:
             sent = self.ledger.get_seat_daily_count(w.seat_id)
             cap = self.config["daily_cap_per_seat"]
-            q_size = self.seat_queues[w.seat_id].qsize()
             status_style = (
                 "green" if w.status in {"READY", "COMPLETED"}
-                else ("yellow" if w.status == "QR_REQUIRED" else "white")
+                else ("yellow" if w.status in {"QR_REQUIRED", "CAP_REACHED"} else "white")
             )
             table.add_row(
                 w.seat_id,
                 f"[{status_style}]{w.status}[/{status_style}]",
                 f"{sent} / {cap}",
-                str(q_size),
+                "0 (Capped)" if w.status == "CAP_REACHED" else str(remaining_q),
                 w.last_action,
             )
         return table
@@ -686,8 +754,21 @@ class OutreachOrchestrator:
             )
             return
 
+        # Check which seats still have remaining daily capacity today
+        available_seats = [
+            seat for seat in self.seat_names
+            if self.ledger.get_seat_daily_count(seat) < self.config["daily_cap_per_seat"]
+        ]
+        if not available_seats:
+            self.console.print(
+                f"[bold yellow]All profiles ({self.seat_names}) have reached today's daily cap of "
+                f"{self.config['daily_cap_per_seat']}. {total_pending} leads remain queued for tomorrow.[/bold yellow]"
+            )
+            return
+
         self.console.print(
-            f"[bold cyan]Loaded {total_pending} unsent leads split equally across {self.seat_names}.[/bold cyan]"
+            f"[bold cyan]Loaded {total_pending} unsent leads into shared queue. "
+            f"Active profiles with remaining cap: {available_seats}.[/bold cyan]"
         )
 
         async with async_playwright() as p:
@@ -696,15 +777,23 @@ class OutreachOrchestrator:
                 worker = SeatWorker(
                     seat_id=seat_id,
                     profile_dir=profile_path,
-                    seat_queue=self.seat_queues[seat_id],
+                    shared_queue=self.shared_queue,
                     ledger=self.ledger,
                     telemetry=self.telemetry,
                     config=self.config,
                 )
                 self.workers.append(worker)
-                await worker.launch(p)
-                if idx < len(self.seat_names):
-                    await asyncio.sleep(self.config["stagger_launch_seconds"])
+                # Only launch browser for seats that have not reached their daily cap
+                if self.ledger.get_seat_daily_count(seat_id) < self.config["daily_cap_per_seat"]:
+                    await worker.launch(p)
+                    if idx < len(self.seat_names):
+                        await asyncio.sleep(self.config["stagger_launch_seconds"])
+                else:
+                    worker.status = "CAP_REACHED"
+                    worker.last_action = (
+                        f"Daily cap already reached ({self.config['daily_cap_per_seat']}/{self.config['daily_cap_per_seat']}) "
+                        f"— all leads assigned to active profile"
+                    )
 
             worker_tasks = [asyncio.create_task(w.run()) for w in self.workers]
             dash_task = asyncio.create_task(self._dashboard_loop())
@@ -720,9 +809,15 @@ class OutreachOrchestrator:
                 if w.context:
                     await w.context.close()
 
-        self.console.print(
-            f"\n[bold green]Runned Successfully — All {total_pending} messages sent and tracked in TRACKER_INTERN![/bold green]"
-        )
+        remaining = self.shared_queue.qsize()
+        if remaining == 0:
+            self.console.print(
+                f"\n[bold green]Runned Successfully — All {total_pending} messages sent and tracked in TRACKER_INTERN![/bold green]"
+            )
+        else:
+            self.console.print(
+                f"\n[bold yellow]Paused — All profiles reached their daily cap. {remaining} leads remain PENDING for tomorrow.[/bold yellow]"
+            )
 
 
 if __name__ == "__main__":
